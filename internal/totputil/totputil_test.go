@@ -2,6 +2,7 @@ package totputil
 
 import (
 	"encoding/base32"
+	"errors"
 	"testing"
 	"time"
 )
@@ -48,13 +49,17 @@ func TestGenerateAlgorithmsAndNormalization(t *testing.T) {
 	rawSecret := []byte("12345678901234567890")
 	b32Secret := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(rawSecret)
 
-	// RFC 6238 test timestamp: 59s -> counter 1 for 30s period
+	// RFC 6238 test timestamp: 59s -> counter 1 for 30s period, 8-digit SHA1 is 94287082
 	ts59 := time.Unix(59, 0).UTC()
 
 	sha1Code, err := GenerateWithAlgorithm(b32Secret, ts59, 30, 8, AlgorithmSHA1)
 	if err != nil {
 		t.Fatalf("SHA1 generate failed: %v", err)
 	}
+	if sha1Code != "94287082" {
+		t.Fatalf("RFC 6238 SHA1 at 59s = %q, want %q", sha1Code, "94287082")
+	}
+
 	sha256Code, err := GenerateWithAlgorithm(b32Secret, ts59, 30, 8, AlgorithmSHA256)
 	if err != nil {
 		t.Fatalf("SHA256 generate failed: %v", err)
@@ -92,6 +97,42 @@ func TestGenerateAlgorithmsAndNormalization(t *testing.T) {
 	}
 	if defaultCode != explicit6Code || len(defaultCode) != 6 {
 		t.Fatalf("Generate = %q, want %q (6 digits)", defaultCode, explicit6Code)
+	}
+
+	// Verify GenerateWithPeriodAndDigits matches explicit SHA1 call
+	pdCode, err := GenerateWithPeriodAndDigits(b32Secret, ts59, 30, 8)
+	if err != nil {
+		t.Fatalf("GenerateWithPeriodAndDigits failed: %v", err)
+	}
+	if pdCode != sha1Code {
+		t.Fatalf("GenerateWithPeriodAndDigits = %q, want %q", pdCode, sha1Code)
+	}
+}
+
+func TestGenerateOptions(t *testing.T) {
+	rawSecret := []byte("12345678901234567890")
+	b32Secret := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(rawSecret)
+	ts := time.Unix(1111111109, 0).UTC()
+
+	// RFC 6238 vector: 1111111109s -> 8-digit SHA1 is 07081804
+	got8, err := Generate(b32Secret, ts, nil, WithDigits(8), WithPeriod(30), WithAlgorithm(AlgorithmSHA1))
+	if err != nil {
+		t.Fatalf("Generate with options failed: %v", err)
+	}
+	if got8 != "07081804" {
+		t.Fatalf("Generate with options = %q, want %q", got8, "07081804")
+	}
+
+	gotSHA256, err := Generate(b32Secret, ts, WithDigits(8), WithAlgorithm(AlgorithmSHA256))
+	if err != nil {
+		t.Fatalf("Generate with SHA256 option failed: %v", err)
+	}
+	wantSHA256, err := GenerateWithAlgorithm(b32Secret, ts, 30, 8, AlgorithmSHA256)
+	if err != nil {
+		t.Fatalf("GenerateWithAlgorithm SHA256 failed: %v", err)
+	}
+	if gotSHA256 != wantSHA256 {
+		t.Fatalf("Generate with SHA256 option = %q, want %q", gotSHA256, wantSHA256)
 	}
 }
 
@@ -155,29 +196,109 @@ func TestTimeBoundariesAndRemaining(t *testing.T) {
 	}
 }
 
-func TestInvalidInputs(t *testing.T) {
+func TestVerify(t *testing.T) {
+	secret := "JBSWY3DPEHPK3PXP"
+	baseTime := time.Unix(1000, 0).UTC()
+	prevTime := baseTime.Add(-30 * time.Second)
+	nextTime := baseTime.Add(30 * time.Second)
+	farFutureTime := baseTime.Add(90 * time.Second)
+
+	prevCode, err := Generate(secret, prevTime)
+	if err != nil {
+		t.Fatalf("Generate(prevTime) failed: %v", err)
+	}
+	currCode, err := Generate(secret, baseTime)
+	if err != nil {
+		t.Fatalf("Generate(baseTime) failed: %v", err)
+	}
+	nextCode, err := Generate(secret, nextTime)
+	if err != nil {
+		t.Fatalf("Generate(nextTime) failed: %v", err)
+	}
+
+	ok, err := Verify(secret, currCode, baseTime, 0)
+	if err != nil || !ok {
+		t.Fatalf("Verify exact match = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	ok, err = Verify(secret, prevCode, baseTime, 0)
+	if err != nil || ok {
+		t.Fatalf("Verify prevCode with skew=0 = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	ok, err = Verify(secret, prevCode, baseTime, 1)
+	if err != nil || !ok {
+		t.Fatalf("Verify prevCode with skew=1 = (%v, %v), want (true, nil)", ok, err)
+	}
+	ok, err = Verify(secret, nextCode, baseTime, 1)
+	if err != nil || !ok {
+		t.Fatalf("Verify nextCode with skew=1 = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	farCode, err := Generate(secret, farFutureTime)
+	if err != nil {
+		t.Fatalf("Generate(farFutureTime) failed: %v", err)
+	}
+	ok, err = Verify(secret, farCode, baseTime, 1)
+	if err != nil || ok {
+		t.Fatalf("Verify out-of-window code = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	ok, err = Verify(secret, "123", baseTime, 1)
+	if err != nil || ok {
+		t.Fatalf("Verify wrong length code = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	code8, err := Generate(secret, baseTime, WithDigits(8), WithPeriod(60), WithAlgorithm(AlgorithmSHA256))
+	if err != nil {
+		t.Fatalf("Generate custom options failed: %v", err)
+	}
+	ok, err = Verify(secret, code8, baseTime, 1, WithDigits(8), WithPeriod(60), WithAlgorithm(AlgorithmSHA256))
+	if err != nil || !ok {
+		t.Fatalf("Verify custom options = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	_, err = Verify(secret, currCode, baseTime, -1)
+	if !errors.Is(err, ErrInvalidSkew) {
+		t.Fatalf("Verify negative skew err = %v, want %v", err, ErrInvalidSkew)
+	}
+
+	highTime := time.Unix(1<<61, 0).UTC()
+	ok, err = Verify(secret, farCode, highTime, 32, WithPeriod(int64(1)<<58))
+	if err != nil || ok {
+		t.Fatalf("Verify large period overflow = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	ok, err = Verify(secret, farCode, highTime, 2, WithPeriod(int64(1)<<60))
+	if err != nil || ok {
+		t.Fatalf("Verify near MaxInt64 overflow = (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
+func TestInvalidInputsAndSentinelErrors(t *testing.T) {
 	validSecret := "JBSWY3DPEHPK3PXP"
 	validTime := time.Unix(1700000000, 0).UTC()
 	beforeEpoch := time.Unix(-1, 0).UTC()
 
 	tests := []struct {
-		name   string
-		secret string
-		t      time.Time
-		period int64
-		digits int
-		alg    Algorithm
+		name    string
+		secret  string
+		t       time.Time
+		period  int64
+		digits  int
+		alg     Algorithm
+		wantErr error
 	}{
-		{name: "empty secret", secret: "", t: validTime, period: 30, digits: 6, alg: AlgorithmSHA1},
-		{name: "whitespace and dashes only", secret: " - \n\t ", t: validTime, period: 30, digits: 6, alg: AlgorithmSHA1},
-		{name: "only padding equals", secret: "====", t: validTime, period: 30, digits: 6, alg: AlgorithmSHA1},
-		{name: "invalid base32 char 1/8/9/0", secret: "INVALID!@#1890", t: validTime, period: 30, digits: 6, alg: AlgorithmSHA1},
-		{name: "zero period", secret: validSecret, t: validTime, period: 0, digits: 6, alg: AlgorithmSHA1},
-		{name: "negative period", secret: validSecret, t: validTime, period: -30, digits: 6, alg: AlgorithmSHA1},
-		{name: "digits too small (0)", secret: validSecret, t: validTime, period: 30, digits: 0, alg: AlgorithmSHA1},
-		{name: "digits too large (10)", secret: validSecret, t: validTime, period: 30, digits: 10, alg: AlgorithmSHA1},
+		{name: "empty secret", secret: "", t: validTime, period: 30, digits: 6, alg: AlgorithmSHA1, wantErr: ErrEmptySecret},
+		{name: "whitespace and dashes only", secret: " - \n\t ", t: validTime, period: 30, digits: 6, alg: AlgorithmSHA1, wantErr: ErrEmptySecret},
+		{name: "only padding equals", secret: "====", t: validTime, period: 30, digits: 6, alg: AlgorithmSHA1, wantErr: ErrEmptySecret},
+		{name: "invalid base32 char 1/8/9/0", secret: "INVALID!@#1890", t: validTime, period: 30, digits: 6, alg: AlgorithmSHA1, wantErr: ErrInvalidSecret},
+		{name: "zero period", secret: validSecret, t: validTime, period: 0, digits: 6, alg: AlgorithmSHA1, wantErr: ErrInvalidPeriod},
+		{name: "negative period", secret: validSecret, t: validTime, period: -30, digits: 6, alg: AlgorithmSHA1, wantErr: ErrInvalidPeriod},
+		{name: "digits too small (0)", secret: validSecret, t: validTime, period: 30, digits: 0, alg: AlgorithmSHA1, wantErr: ErrInvalidDigits},
+		{name: "digits too large (10)", secret: validSecret, t: validTime, period: 30, digits: 10, alg: AlgorithmSHA1, wantErr: ErrInvalidDigits},
 		{name: "unsupported algorithm", secret: validSecret, t: validTime, period: 30, digits: 6, alg: Algorithm("MD5")},
-		{name: "timestamp before epoch", secret: validSecret, t: beforeEpoch, period: 30, digits: 6, alg: AlgorithmSHA1},
+		{name: "timestamp before epoch", secret: validSecret, t: beforeEpoch, period: 30, digits: 6, alg: AlgorithmSHA1, wantErr: ErrBeforeEpoch},
 	}
 
 	for _, tc := range tests {
@@ -186,13 +307,16 @@ func TestInvalidInputs(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected error for %s, got nil (code=%q)", tc.name, code)
 			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error for %s = %v, want %v", tc.name, err, tc.wantErr)
+			}
 		})
 	}
 
-	if _, err := RemainingWithPeriod(validTime, 0); err == nil {
-		t.Fatal("RemainingWithPeriod with period=0 expected error, got nil")
+	if _, err := RemainingWithPeriod(validTime, 0); !errors.Is(err, ErrInvalidPeriod) {
+		t.Fatalf("RemainingWithPeriod with period=0 err = %v, want %v", err, ErrInvalidPeriod)
 	}
-	if _, err := RemainingWithPeriod(beforeEpoch, 30); err == nil {
-		t.Fatal("RemainingWithPeriod before epoch expected error, got nil")
+	if _, err := RemainingWithPeriod(beforeEpoch, 30); !errors.Is(err, ErrBeforeEpoch) {
+		t.Fatalf("RemainingWithPeriod before epoch err = %v, want %v", err, ErrBeforeEpoch)
 	}
 }
